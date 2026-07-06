@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from sqlalchemy import insert, select
 
@@ -12,6 +13,9 @@ from core.database import Candidate, NormalizedProfileModel, ParsedResumeModel, 
 from core.job_queue import JobQueue
 
 
+logger = structlog.get_logger(__name__)
+
+
 router = APIRouter()
 queue = JobQueue()
 
@@ -19,8 +23,40 @@ queue = JobQueue()
 @router.post("/parse")
 async def parse_resume(request: Request, file: UploadFile = File(...), job_id: str = Form(None), _: str = Depends(api_key_auth)):
     raw = await file.read()
+    logger.debug("resume_received", filename=file.filename, raw_text=raw.decode("utf-8", errors="ignore")[:2000])
+    # Fetch job description for ranking if job_id provided
+    job_description = None
+    if job_id:
+        # 1. Try SQL
+        try:
+            async with AsyncSessionLocal() as session:
+                from core.database import Job
+                res = await session.execute(select(Job).where(Job.id == job_id))
+                job_row = res.scalar_one_or_none()
+                if job_row:
+                    from api.models.resume import JobDescription
+                    job_description = JobDescription(description=job_row.description)
+        except Exception:
+            pass
+        
+        # 2. Try STORE Fallback
+        if not job_description:
+            try:
+                data = STORE.load()
+                job_data = data.get("jobs", {}).get(job_id)
+                if job_data:
+                    from api.models.resume import JobDescription
+                    job_description = JobDescription(description=job_data.get("content", ""))
+            except Exception:
+                pass
+
     orchestrator = request.app.state.orchestrator
-    state = await orchestrator.run(raw_file=raw, file_type=(file.filename or "txt").split(".")[-1])
+    state = await orchestrator.run(
+        raw_file=raw, 
+        file_type=(file.filename or "txt").split(".")[-1],
+        job_description=job_description,
+        job_id=job_id
+    )
     parsed = state.get("parsed_resume")
     profile = state.get("normalized_profile")
 
@@ -99,52 +135,51 @@ async def parse_zip(request: Request, file: UploadFile = File(...), job_id: str 
     # Optional Job Description for ranking
     job_description = None
     if job_id:
-        async with AsyncSessionLocal() as session:
-            from core.database import Job
-            res = await session.execute(select(Job).where(Job.id == job_id))
-            job_row = res.scalar_one_or_none()
-            if job_row:
-                from api.models.resume import JobDescription
-                job_description = JobDescription(description=job_row.description)
+        # 1. Try SQL
+        try:
+            async with AsyncSessionLocal() as session:
+                from core.database import Job
+                res = await session.execute(select(Job).where(Job.id == job_id))
+                job_row = res.scalar_one_or_none()
+                if job_row:
+                    from api.models.resume import JobDescription
+                    job_description = JobDescription(description=job_row.description)
+        except Exception:
+            pass
+        
+        # 2. Try STORE Fallback
+        if not job_description:
+            try:
+                data = STORE.load()
+                job_data = data.get("jobs", {}).get(job_id)
+                if job_data:
+                    from api.models.resume import JobDescription
+                    job_description = JobDescription(description=job_data.get("content", ""))
+            except Exception:
+                pass
 
     for filename, raw_bytes in extracted:
         try:
-            state = await orchestrator.run(raw_file=raw_bytes, file_type=filename.split(".")[-1])
+            # The orchestrator now handles ALL persistence (Candidate, Resume, Profile, STORE, and Job link)
+            state = await orchestrator.run(
+                raw_file=raw_bytes, 
+                file_type=filename.split(".")[-1],
+                job_description=job_description,
+                job_id=job_id
+            )
             parsed = state.get("parsed_resume")
-            profile = state.get("normalized_profile")
+            match = state.get("match_result")
 
             if parsed:
-                file_hash = hashlib.sha256(raw_bytes).hexdigest()
-                async with AsyncSessionLocal() as session:
-                    await session.execute(insert(Candidate).values(id=parsed.candidate_id, name=parsed.name, email=parsed.email, raw_text=parsed.raw_text, file_hash=file_hash))
-                    await session.execute(insert(ParsedResumeModel).values(candidate_id=parsed.candidate_id, parsed_json=parsed.model_dump()))
-                    if profile:
-                        await session.execute(insert(NormalizedProfileModel).values(candidate_id=parsed.candidate_id, skills_json=profile.model_dump(), implied_skills_json={"implied": profile.implied_skills}))
-                    await session.commit()
-                
-                match_score = 0
-                if job_description and profile:
-                    match_result = await matcher.match(profile, job_description)
-                    match_score = match_result.score
-                    # Store match result
-                    async with AsyncSessionLocal() as session:
-                        await session.execute(insert(MatchResultModel).values(
-                            candidate_id=parsed.candidate_id,
-                            job_description_hash=hashlib.sha256(job_description.description.encode("utf-8")).hexdigest(),
-                            score=match_score,
-                            matched_skills=match_result.matched_skills,
-                            missing_skills=match_result.missing_skills
-                        ))
-                        await session.commit()
-
                 results.append({
                     "filename": filename,
                     "candidate_id": parsed.candidate_id,
                     "name": parsed.name,
-                    "score": match_score
+                    "score": match.score if match else 0.0
                 })
         except Exception as e:
-            print(f"Error processing {filename}: {e}")
+            import structlog
+            structlog.get_logger(__name__).warning("batch_zip_item_failed", filename=filename, error=str(e))
 
     # Rank by score
     results.sort(key=lambda x: x["score"], reverse=True)
