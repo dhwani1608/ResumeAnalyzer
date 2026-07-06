@@ -35,5 +35,6 @@ async def extract_pdf_text(content: bytes) -> str:
     if text:
         return text
 
-    with fitz.open(stream=content, filetype="pdf") as doc:
-        return "\n".join(page.get_text("text") for page in doc)
+    doc = fitz.open(stream=content, filetype="pdf")
+    result = "\n".join(page.get_text("text") for page in doc)
+    return result

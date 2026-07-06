@@ -256,6 +256,44 @@ async def legacy_get_resume(request: Request, resume_id: str = Query(...)):
     return {"request_id": request.state.request_id, "data": _as_resume_response(record)}
 
 
+@router.get("/resumes/search")
+async def legacy_search_resumes(q: str = Query(..., min_length=1)):
+    """Search resumes by name or skills - legacy endpoint for backwards compatibility."""
+    from core.database import AsyncSessionLocal
+    data = STORE.load()
+    results = []
+    
+    # Search in SQL database
+    try:
+        async with AsyncSessionLocal() as session:
+            query = f"SELECT * FROM candidates WHERE name LIKE '%{q}%' OR raw_text LIKE '%{q}%'"
+            from sqlalchemy import text
+            res = await session.execute(text(query))
+            rows = res.fetchall()
+            for row in rows:
+                results.append({
+                    "resume_id": row[0],
+                    "name": row[1],
+                    "email": row[2],
+                    "source": "sql"
+                })
+    except Exception:
+        pass
+    
+    # Fallback: search in legacy JSON store
+    for resume_id, record in data.get("resumes", {}).items():
+        name = record.get("title", "") or ""
+        raw_text = record.get("raw_text", "")[:500]
+        if q.lower() in name.lower() or q.lower() in raw_text.lower():
+            results.append({
+                "resume_id": resume_id,
+                "name": name,
+                "source": "legacy"
+            })
+    
+    return {"query": q, "count": len(results), "results": results[:50]}
+
+
 @router.get("/resumes/list")
 async def legacy_list_resumes(include_master: bool = Query(False)):
     data = STORE.load()

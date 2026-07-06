@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import hashlib
 import os
+import time
 from typing import Any
 
 from redis.asyncio import Redis
@@ -12,7 +12,8 @@ class JobQueue:
         self.redis = Redis.from_url(os.getenv("REDIS_URL", "redis://redis:6379/0"), decode_responses=True)
 
     async def enqueue(self, payload: dict[str, Any]) -> str:
-        job_id = hashlib.sha256(str(payload).encode("utf-8")).hexdigest()[:24]
+        ts = int(time.time() * 1000)
+        job_id = f"job_{ts}"
         await self.redis.hset(f"job:{job_id}", mapping={"status": "queued", "payload": str(payload)})
         await self.redis.rpush("jobs:queue", job_id)
         return job_id

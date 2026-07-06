@@ -39,6 +39,40 @@ class MatchingAgent:
             "SQL": "Complete advanced SQL joins, window functions, and indexing labs.",
         }
 
+    async def _extract_requirements(self, description: str) -> dict[str, list[str]]:
+        """Extract required and nice-to-have skills from raw JD text."""
+        if not self.google_key or not self.gemini_client:
+            # Simple fallback: extract capitalized words as potential skills
+            import re
+            words = list(set(re.findall(r'\b[A-Z][a-zA-Z0-9+#\.]+\b', description)))
+            return {"required": words[:10], "nice": []}
+
+        try:
+            model = self.gemini_client.GenerativeModel('gemini-1.5-flash')
+            prompt = f"""
+            Analyze the following Job Description and extract technical skills.
+            Return a JSON object with:
+            - "required_skills": List of must-have tech skills
+            - "nice_to_have_skills": List of preferred tech skills
+            - "min_years_experience": Number (float)
+            
+            JD: {description[:3000]}
+            """
+            response = await model.generate_content_async(prompt)
+            import json
+            import re
+            match = re.search(r'\{.*\}', response.text, re.DOTALL)
+            if match:
+                data = json.loads(match.group(0))
+                return {
+                    "required": data.get("required_skills", []),
+                    "nice": data.get("nice_to_have_skills", []),
+                    "min_years": float(data.get("min_years_experience", 0))
+                }
+        except Exception:
+            pass
+        return {"required": [], "nice": [], "min_years": 0.0}
+
     def _best_similarity(self, source: str, targets: Iterable[str]) -> float:
         t = [x for x in targets if x]
         if not t:
@@ -80,9 +114,20 @@ class MatchingAgent:
         return score
 
     async def match(self, candidate: NormalizedProfile, job: JobDescription) -> MatchResult:
-        cand_skills = [s.skill.canonical for s in candidate.normalized_skills] + candidate.implied_skills
+        # 1. Check if we need to extract requirements
         req = list(dict.fromkeys(job.required_skills))
         nice = list(dict.fromkeys(job.nice_to_have_skills))
+        min_years = job.min_years_experience
+        
+        if not req and job.description:
+            extracted = await self._extract_requirements(job.description)
+            req = extracted.get("required", [])
+            nice = extracted.get("nice", [])
+            min_years = extracted.get("min_years", 0.0)
+
+        cand_skills = [s.skill.canonical for s in candidate.normalized_skills] + candidate.implied_skills
+        req = list(dict.fromkeys(req))
+        nice = list(dict.fromkeys(nice))
 
         req_scores = [self._best_similarity(r, cand_skills) for r in req] if req else [0.0]
         nice_scores = [self._best_similarity(n, cand_skills) for n in nice] if nice else [0.0]
@@ -91,7 +136,7 @@ class MatchingAgent:
         nice_score = sum(nice_scores) / max(len(nice_scores), 1)
 
         total_years = max((w.skill.confidence for w in candidate.normalized_skills), default=0.0) * 10
-        exp_depth = min(total_years / max(job.min_years_experience, 1.0), 1.0)
+        exp_depth = min(total_years / max(min_years, 1.0), 1.0)
 
         final = 0.6 * req_score + 0.2 * nice_score + 0.2 * exp_depth
         matched = [r for r, s in zip(req, req_scores) if s >= 0.65] + [n for n, s in zip(nice, nice_scores) if s >= 0.65]
